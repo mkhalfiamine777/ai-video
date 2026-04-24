@@ -3,7 +3,7 @@ import { Sparkles, Play, Download, Loader2, Video, RefreshCw } from 'lucide-reac
 import { useStore } from './store/useStore'
 import './App.css'
 
-const BACKEND_URL = "http://127.0.0.1:8765"
+const BACKEND_URL = "https://ai-video-production-b398.up.railway.app"
 
 function App() {
   const { 
