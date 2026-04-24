@@ -1,0 +1,49 @@
+# ========================
+# Python (AI Backend)
+# ========================
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.env
+
+# ========================
+# AI Models & Media Output
+# ========================
+models/
+output/
+*.pth
+*.pt
+*.safetensors
+*.gguf
+*.mp4
+*.mkv
+*.wav
+*.mp3
+
+# ========================
+# Node.js (React/Electron Frontend)
+# ========================
+node_modules/
+dist/
+build/
+.npm/
+npm-debug.log*
+
+# ========================
+# Go (Railway Cloud)
+# ========================
+cloud/server
+*.exe
+*.dll
+*.so
+*.dylib
+
+# ========================
+# OS & IDE Files
+# ========================
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
