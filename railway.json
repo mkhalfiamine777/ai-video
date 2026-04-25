@@ -7,6 +7,10 @@
   "deploy": {
     "numReplicas": 1,
     "sleepApplication": false,
-    "restartPolicyType": "ON_FAILURE"
+    "restartPolicyType": "ON_FAILURE",
+    "resources": {
+      "gpu": 1,
+      "gpuType": "NVIDIA_L4"
+    }
   }
 }
