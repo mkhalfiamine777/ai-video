@@ -25,7 +25,8 @@ COPY . .
 ENV HF_HUB_ENABLE_HF_TRANSFER=1
 ENV VRAM_PROFILE=balanced
 
-# المنفذ
-EXPOSE 8765
+# المنفذ الخاص بـ Hugging Face
+EXPOSE 7860
 
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8765"]
+# تشغيل السيرفر على منفذ 7860
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "7860"]
