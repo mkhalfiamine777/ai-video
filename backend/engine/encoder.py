@@ -95,6 +95,17 @@ class VideoEncoder:
         return {
             "width": vs.get("width", 0),
             "height": vs.get("height", 0),
-            "fps": eval(vs.get("r_frame_rate", "0/1")),
+            "fps": self._parse_fps(vs.get("r_frame_rate", "0/1")),
             "duration": float(vs.get("duration", 0)),
         }
+
+    @staticmethod
+    def _parse_fps(rate_str: str) -> float:
+        """تحويل r_frame_rate (مثل '30/1') لرقم عشري بدون eval"""
+        try:
+            if "/" in rate_str:
+                num, den = rate_str.split("/", 1)
+                return float(num) / float(den) if float(den) != 0 else 0.0
+            return float(rate_str)
+        except (ValueError, ZeroDivisionError):
+            return 0.0

@@ -1,42 +1,58 @@
 package handlers
 
 import (
+    "fmt"
+    "ai-video-cloud/auth"
     "ai-video-cloud/db"
     "github.com/gofiber/fiber/v2"
     "github.com/google/uuid"
+    "github.com/go-playground/validator/v10"
 )
 
 type GenerateRequest struct {
-    Prompt          string `json:"prompt"`
-    NegativePrompt  string `json:"negative_prompt"`
-    DurationSeconds int    `json:"duration_seconds"`
-    QualityPreset   string `json:"quality_preset"`
-    FPS             int    `json:"fps"`
+    Prompt          string `json:"prompt" validate:"required,min=3,max=500"`
+    NegativePrompt  string `json:"negative_prompt" validate:"max=500"`
+    Profile         string `json:"profile" validate:"required,oneof=4K_30fps ultra_safe balanced"`
+    Seed            int    `json:"seed"`
+    FPS             int    `json:"fps" validate:"min=4,max=60"`
 }
 
 func GenerateHandler(hub *WSHub, database *db.DB) fiber.Handler {
+    validate := validator.New()
+
     return func(c *fiber.Ctx) error {
         var req GenerateRequest
-        if err := c.BodyParser(&req); err != nil || req.Prompt == "" {
-            return c.Status(400).JSON(fiber.Map{"error": "يجب توفير وصف (prompt) للمقطع"})
+        if err := c.BodyParser(&req); err != nil {
+            return c.Status(400).JSON(fiber.Map{"error": "Invalid request body format"})
+        }
+        
+        // التحقق من الحقول
+        if err := validate.Struct(req); err != nil {
+            return c.Status(400).JSON(fiber.Map{
+                "error": fmt.Sprintf("Validation failed: %v", err),
+            })
         }
         
         if !hub.MachineConnected() {
             return c.Status(503).JSON(fiber.Map{"error": "الجهاز المحلي (مُولد الذكاء الاصطناعي) غير متصل بالسحابة حالياً"})
         }
 
-        if req.QualityPreset == "" {
-            req.QualityPreset = "4K_30fps"
-        }
-        if req.DurationSeconds == 0 {
-            req.DurationSeconds = 5
+        if req.Profile == "" {
+            req.Profile = "4K_30fps"
         }
         if req.FPS == 0 {
             req.FPS = 24
         }
         
         jobID := uuid.New().String()
-        database.CreateJob(jobID, req.Prompt, req.QualityPreset)
+        
+        // استخراج آمن لهوية المستخدم لمنع الـ Panic
+        userID, ok := c.Locals("userID").(string)
+        if !ok || userID == "" {
+            userID = "anonymous" 
+        }
+        
+        database.CreateJob(jobID, userID, req.Prompt, req.Profile)
         
         hub.mu.Lock()
         hub.activeJobs++
@@ -59,9 +75,10 @@ func GenerateHandler(hub *WSHub, database *db.DB) fiber.Handler {
 
 func JobStatusHandler(database *db.DB) fiber.Handler {
     return func(c *fiber.Ctx) error {
-        job := database.GetJob(c.Params("id"))
+        userID, _ := c.Locals("userID").(string)
+        job := database.GetJob(c.Params("id"), userID)
         if job == nil {
-            return c.Status(404).JSON(fiber.Map{"error": "المهمة غير موجودة"})
+            return c.Status(404).JSON(fiber.Map{"error": "المهمة غير موجودة أو غير مصرح لك بمشاهدتها"})
         }
         return c.JSON(job)
     }
@@ -69,22 +86,60 @@ func JobStatusHandler(database *db.DB) fiber.Handler {
 
 func ListJobsHandler(database *db.DB) fiber.Handler {
     return func(c *fiber.Ctx) error {
-        return c.JSON(database.ListJobs())
+        userID, _ := c.Locals("userID").(string)
+        return c.JSON(database.ListJobs(userID))
     }
 }
 
 func CancelJobHandler(hub *WSHub, database *db.DB) fiber.Handler {
     return func(c *fiber.Ctx) error {
         jid := c.Params("id")
+        userID, _ := c.Locals("userID").(string)
         
-        // إشعار الجهاز المحلي لإلغاء المهمة
+        // التحقق من الملكية قبل أي إجراء
+        if err := database.CancelJob(jid, userID); err != nil {
+            return c.Status(403).JSON(fiber.Map{"error": "غير مصرح لك بإلغاء هذه المهمة أو أنها غير موجودة"})
+        }
+        
+        // إشعار الجهاز المحلي لإلغاء المهمة فعلياً
         hub.sendToMachine(WSMessage{Cmd: "cancel", JobID: jid})
-        database.CancelJob(jid)
         
         hub.mu.Lock()
         if hub.activeJobs > 0 { hub.activeJobs-- }
         hub.mu.Unlock()
         
-        return c.JSON(fiber.Map{"status": "cancelled", "message": "تم إرسال أمر الإلغاء"})
+        return c.JSON(fiber.Map{"status": "cancelled", "message": "تم إيقاف المهمة بنجاح"})
     }
+}
+
+// LoginRequest defines the expected payload for the login endpoint
+type LoginRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// LoginHandler authenticates the user and returns a JWT
+func LoginHandler() fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		var req LoginRequest
+		if err := c.BodyParser(&req); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
+		}
+
+		// TODO: Implement actual database user validation
+		// For now, we use a simple hardcoded check as per the implementation plan
+		if req.Email != "user@example.com" || req.Password != "password123" {
+			return c.Status(401).JSON(fiber.Map{"error": "Invalid email or password"})
+		}
+
+		token, err := auth.GenerateToken(req.Email, req.Email)
+		if err != nil {
+			return c.Status(500).JSON(fiber.Map{"error": "Failed to generate token"})
+		}
+
+		return c.JSON(fiber.Map{
+			"token":   token,
+			"expires": "24h",
+		})
+	}
 }

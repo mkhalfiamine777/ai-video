@@ -1,256 +1,255 @@
 """
-backend/engine/generator.py
-النموذج : THUDM/CogVideoX-2b  (4.5 GB تحميل — 2 GB VRAM فعلي)
-الجهاز  : GTX 1050 Ti (4 GB VRAM)
-التاريخ : 23 أبريل 2026
+CogVideoX-2B — Surgical Generator (v3.0)
+========================================
+Optimised for Google Colab Free (T4 / 12.6GB RAM).
+
+This version implements the "Surgical Loading" strategy:
+1. Load T5 Text Encoder -> Quantize 8-bit -> Move to GPU -> Encode -> DELETE from RAM.
+2. Load VAE -> Move to GPU.
+3. Load UNet -> Stream from safetensors directly to GPU (bypassing RAM buffer).
 """
 
-import torch, gc, os, pynvml
-from diffusers import CogVideoXPipeline
-from diffusers.utils import export_to_video
+import gc
+import os
+import logging
+import threading
+from typing import Optional, Callable
 
-# ══════════════════════════════════════════════════════
-# المسار المحلي للنموذج لضمان السرعة ومنع إعادة التحميل
-MODEL_ID = os.path.join(os.getcwd(), "backend", "models", "cogvideox-2b")
-# في حال لم يتوفر المسار المحلي، فاستخدم المعرف السحابي
-if not os.path.exists(MODEL_ID):
-    MODEL_ID = "THUDM/CogVideoX-2b"
+import torch
+import numpy as np
+
+from utils.logging_config import setup_logger
+
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "expandable_segments:True,max_split_size_mb:128"
+)
+
+logger = setup_logger("SurgicalEngine")
+
+MODEL_ID = "THUDM/CogVideoX-2b"
 
 VRAM_PROFILES = {
-    # الأسلم — أول تشغيل دائماً هنا
     "ultra_safe": {
-        "width": 384, "height": 224, "num_frames": 13,
-        "steps": 20,  "guidance": 6.0, "fps": 8,
-        "label": "جودة سريعة | 1.5 ثانية | نجاح مضمون %100",
+        "width": 512, "height": 320, "num_frames": 9,
+        "num_inference_steps": 30, "guidance_scale": 6.0, "fps": 8,
+        "label": "Rocket Mode | 320p | 9 Frames",
     },
-    # موصى به لـ 1050 Ti بعد التأكد من الاستقرار
-    "safe": {
-        "width": 720, "height": 480, "num_frames": 25,
-        "steps": 35,  "guidance": 6.5, "fps": 8,
-        "label": "720×480 | 25 إطار | ~2 دقيقة توليد",
-    },
-    # للتجارب بعد التأكد من الثبات الحراري
     "balanced": {
-        "width": 720, "height": 480, "num_frames": 49,
-        "steps": 42,  "guidance": 7.0, "fps": 8,
-        "label": "720×480 | 49 إطار | ~4 دقائق توليد",
+        "width": 512, "height": 480, "num_frames": 17,
+        "num_inference_steps": 30, "guidance_scale": 6.0, "fps": 8,
+        "label": "Balanced | 480p | 17 Frames",
     },
 }
-# ══════════════════════════════════════════════════════
+DEFAULT_PROFILE = "ultra_safe"
+
+
+# -----------------------------------------------------------------------------
+# Utils
+# -----------------------------------------------------------------------------
+
+def _ram_gb() -> float:
+    import psutil
+    return psutil.Process(os.getpid()).memory_info().rss / 1e9
+
+
+def _vram_gb() -> float:
+    if not torch.cuda.is_available():
+        return 0.0
+    return torch.cuda.memory_allocated() / 1e9
+
+
+def _snap(label: str) -> None:
+    logger.info("📊 %-35s RAM: %.2f GB | VRAM: %.2f GB", label, _ram_gb(), _vram_gb())
+
+
+def _purge(label: str = "") -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if label:
+        _snap(f"After Purge [{label}]")
+
+
+# -----------------------------------------------------------------------------
+# Surgical Stages
+# -----------------------------------------------------------------------------
+
+class _TextEncoderStage:
+    def __init__(self, model_id: str):
+        self.model_id = model_id
+
+    def encode(
+        self,
+        prompts: list[str],
+        negative_prompts: list[str],
+        max_length: int = 226,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from transformers import T5EncoderModel, AutoTokenizer
+        from optimum.quanto import quantize, qint8
+
+        _snap("Before Text Encoder Load")
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            self.model_id, subfolder="tokenizer"
+        )
+
+        logger.info("⏳ Loading T5 EncoderModel …")
+        encoder = T5EncoderModel.from_pretrained(
+            self.model_id,
+            subfolder="text_encoder",
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+        )
+        
+        logger.info("⚙️  Quantising T5 to 8-bit …")
+        quantize(encoder, weights=qint8)
+        encoder.eval()
+        
+        encoder = encoder.to("cuda")
+
+        def _tokenize(texts: list[str]) -> dict:
+            return tokenizer(
+                texts,
+                max_length=max_length,
+                padding="max_length",
+                truncation=True,
+                return_tensors="pt",
+            ).to("cuda")
+
+        logger.info("✏️  Encoding prompts …")
+        with torch.no_grad():
+            pos_ids = _tokenize(prompts)
+            prompt_embeds = encoder(**pos_ids).last_hidden_state.to(
+                dtype=torch.float16, device="cuda"
+            )
+
+            neg_ids = _tokenize(negative_prompts)
+            prev_neg_embeds = encoder(**neg_ids).last_hidden_state.to(
+                dtype=torch.float16, device="cuda"
+            )
+
+        del encoder, tokenizer, pos_ids, neg_ids
+        _purge("Text Encoder Evicted")
+
+        return prompt_embeds, prev_neg_embeds
 
 
 class VideoGenerator:
+    def __init__(self, model_id: str = MODEL_ID):
+        self.model_id = model_id
+        self.pipe: Optional[object] = None
+        self._lock = threading.Lock()
+        self._encoder_stage = _TextEncoderStage(model_id)
 
-    def __init__(self, vram_profile: str = "safe"):
-        self.model_id    = MODEL_ID
-        self.profile_key = vram_profile
-        self.pipe        = None
-        self.device      = "cuda" if torch.cuda.is_available() else "cpu"
-        self._log_hardware()
+    def load_model(self) -> None:
+        from diffusers import AutoencoderKLCogVideoX, CogVideoXTransformer3DModel, CogVideoXDPMScheduler, CogVideoXPipeline
 
-    # ── معلومات الجهاز عند البدء ──────────────────────
-    def _log_hardware(self):
-        if self.device == "cuda":
-            try:
-                pynvml.nvmlInit()
-                h    = pynvml.nvmlDeviceGetHandleByIndex(0)
-                info = pynvml.nvmlDeviceGetMemoryInfo(h)
-                temp = pynvml.nvmlDeviceGetTemperature(
-                    h, pynvml.NVML_TEMPERATURE_GPU
-                )
-                print(f"[GPU] {torch.cuda.get_device_name(0)}")
-                print(
-                    f"[GPU] VRAM: {info.total/1e9:.1f}GB"
-                    f" | حرة: {info.free/1e9:.1f}GB"
-                    f" | حرارة: {temp}°C"
-                )
-                if temp > 80:
-                    print("[GPU] ⚠️  حرارة مرتفعة — انتظر حتى تنخفض دون 75°C")
-            except Exception as e:
-                print(f"[GPU] تحذير pynvml: {e}")
-        else:
-            print("[CPU] لا يوجد GPU — وضع بطيء جداً")
+        _purge("Pre-load Initialization")
 
-    # ── تحميل النموذج ─────────────────────────────────
-    def load_model(self):
-        print(f"[MODEL] تحميل {self.model_id} ...")
+        # 1. Load VAE
+        logger.info("⏳ Loading VAE …")
+        vae = AutoencoderKLCogVideoX.from_pretrained(
+            self.model_id, subfolder="vae", torch_dtype=torch.float16, low_cpu_mem_usage=True
+        ).to("cuda")
+        vae.enable_slicing()
+        vae.enable_tiling()
+        vae.eval()
+        _purge("VAE Loaded")
+
+        # 2. Load UNet (Surgical Safetensors Stream)
+        logger.info("⏳ Loading UNet (Safetensors -> CUDA Stream) …")
+        unet = CogVideoXTransformer3DModel.from_pretrained(
+            self.model_id,
+            subfolder="transformer",
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+            device_map="cuda:0"  # Stream weights directly to GPU
+        )
+        unet.eval()
+        _purge("UNet Loaded")
+
+        # 3. Scheduler
+        scheduler = CogVideoXDPMScheduler.from_pretrained(self.model_id, subfolder="scheduler")
+
+        # 4. Assemble
+        self.pipe = CogVideoXPipeline(
+            tokenizer=None,
+            text_encoder=None,
+            vae=vae,
+            transformer=unet,
+            scheduler=scheduler,
+        )
+        self.pipe.safety_checker = None
         
-        try:
-            # محاولة التحميل من المجلد المحلي أولاً لضمان السرعة
-            self.pipe = CogVideoXPipeline.from_pretrained(
-                self.model_id,
-                torch_dtype=torch.float16,
-                local_files_only=True
-            )
-        except Exception as e:
-            print(f"[MODEL] تنبيه: خطأ في الملفات المحلية ({e}). جاري جلب النسخة السليمة من الإنترنت...")
-            # التحميل من الإنترنت في حال وجود تلف أو نقص في الملفات المحلية
-            self.pipe = CogVideoXPipeline.from_pretrained(
-                "THUDM/CogVideoX-2b",
-                torch_dtype=torch.float16,
-                local_files_only=False
-            )
+        logger.info("✅ Surgical Engine Ready.")
+        _snap("Final Loaded State")
 
-        if self.device == "cuda":
-            # ترتيب صارم — لا تغيّره
-            self.pipe.enable_sequential_cpu_offload()  # طبقة بطبقة في VRAM
-            self.pipe.vae.enable_slicing()             # VAE إطاراً إطاراً
-            self.pipe.vae.enable_tiling()              # كل إطار على بلاطات
-            self.pipe.enable_attention_slicing("auto") # Attention مقسّم
-            print("[MODEL] تحسينات VRAM: sequential_offload + VAE slicing/tiling ✓")
-        else:
-            self.pipe = self.pipe.to("cpu")
-
-        print("[MODEL] جاهز ✓")
-
-    # ── التوليد الرئيسي ───────────────────────────────
     def generate(
         self,
         prompt: str,
-        negative_prompt: str = (
-            "low quality, blurry, distorted, deformed, "
-            "noisy, grainy, watermark, text, subtitle"
-        ),
-        # يُستخدم Profile إذا لم تُحدَّد قيم صريحة
-        width: int       = None,
-        height: int      = None,
-        num_frames: int  = None,
-        steps: int       = None,
-        guidance: float  = None,
-        fps: int         = None,
-        seed: int        = 42,
-        output_path: str = "output/raw.mp4",
-        progress_callback=None,
-    ) -> str:
-
+        negative_prompt: str = "low quality, blurry, distorted",
+        profile: str = DEFAULT_PROFILE,
+        seed: Optional[int] = 42,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> np.ndarray:
         if self.pipe is None:
-            self.load_model()
+            raise RuntimeError("Run load_model() first.")
 
-        # قيم Profile الافتراضية
-        p          = VRAM_PROFILES[self.profile_key]
-        width      = width      or p["width"]
-        height     = height     or p["height"]
-        num_frames = num_frames or p["num_frames"]
-        steps      = steps      or p["steps"]
-        guidance   = guidance   or p["guidance"]
-        fps        = fps        or p["fps"]   # دائماً 8 لـ CogVideoX-2B
+        cfg = VRAM_PROFILES[profile]
+        total_steps = cfg["num_inference_steps"]
 
-        os.makedirs(os.path.dirname(output_path) or "output", exist_ok=True)
-        print(
-            f"[GEN] {width}×{height}"
-            f" | {num_frames} إطار"
-            f" | {steps} خطوة"
-            f" | {fps}fps"
+        # Stage A: Pre-encoding (Temporary T5)
+        logger.info("📝 Encoding prompted state …")
+        prompt_embeds, negative_embeds = self._encoder_stage.encode(
+            prompts=[prompt],
+            negative_prompts=[negative_prompt],
         )
 
-        # مسح VRAM قبل البدء
-        if self.device == "cuda":
-            torch.cuda.empty_cache()
-            gc.collect()
+        # Stage B: Generating
+        logger.info("🎬 Denoising starting — profile: %s", profile)
+        generator = torch.Generator(device="cuda").manual_seed(seed) if seed is not None else None
 
-        # Callback للتقدم مع صمام أمان حراري
-        import time
-        def on_step(pipe, step, timestep, kwargs):
-            # فحص الحرارة (Safety First)
-            try:
-                pynvml.nvmlInit()
-                h = pynvml.nvmlDeviceGetHandleByIndex(0)
-                temp = pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)
-                if temp > 78:
-                    if progress_callback: progress_callback(None, f"⚠️ تبريد اضطراري (الحرارة {temp}°C)...")
-                    time.sleep(15) # توقف للتبريد
-            except: pass
-
-            if progress_callback:
-                pct = int((step + 1) / steps * 80)
-                progress_callback(pct, f"توليد {step+1}/{steps} (حرارة: {temp if 'temp' in locals() else '??'}°C)")
+        def _progress_cb(pipe, step, timestep, kwargs):
+            if on_progress:
+                on_progress(step + 1, total_steps)
             return kwargs
 
-        if progress_callback:
-            progress_callback(3, "بدء التوليد...")
-
-        try:
-            result = self.pipe(
-                prompt               = prompt,
-                negative_prompt      = negative_prompt,
-                num_frames           = num_frames,
-                width                = width,
-                height               = height,
-                num_inference_steps  = steps,
-                guidance_scale       = guidance,
-                generator            = torch.Generator("cpu").manual_seed(seed),
-                callback_on_step_end = on_step,
-            )
-
-            # فك تشفير البيانات (Decoding)
-            # في وضع ultra_safe نستخدم المعالج (CPU) لتوفير آخر قطرة ذاكرة في GPU
-            if self.profile_key == "ultra_safe":
-                if progress_callback: progress_callback(85, "تلوين الفيديو عبر المعالج (آمن)...")
-                self.pipe.vae.to("cpu")
-                # معالجة البيانات وتحويلها لصور PIL
-                latents = result.frames.to("cpu")
-                video_pt = self.pipe.decode_latents(latents)
-                frames = self.pipe.video_processor.postprocess_video(video_pt, output_type="pil")[0]
-                self.pipe.vae.to(self.device)
-            else:
-                frames = result.frames[0]
-
-            if progress_callback:
-                progress_callback(95, "حفظ الفيديو النهائي...")
-
-            export_to_video(frames, output_path, fps=fps)
-            print(f"[GEN] ✓ {output_path}")
-            return output_path
-
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            gc.collect()
-            # تراجع تلقائي للـ Profile الأصغر
-            if self.profile_key != "ultra_safe":
-                print("[GEN] OOM — تراجع تلقائي إلى ultra_safe ...")
-                self.profile_key = "ultra_safe"
-                return self.generate(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt,
-                    seed=seed,
-                    output_path=output_path,
-                    progress_callback=progress_callback,
+        with self._lock:
+            _purge()
+            try:
+                output = self.pipe(
+                    prompt_embeds=prompt_embeds,
+                    negative_prompt_embeds=negative_embeds,
+                    num_frames=cfg["num_frames"],
+                    height=cfg["height"],
+                    width=cfg["width"],
+                    num_inference_steps=total_steps,
+                    guidance_scale=cfg["guidance_scale"],
+                    generator=generator,
+                    callback_on_step_end=_progress_cb,
+                    callback_on_step_end_tensor_inputs=["latents"],
                 )
-            raise RuntimeError(
-                "نفدت ذاكرة GPU حتى بأدنى الإعدادات.\n"
-                "أغلق كل البرامج الأخرى وأعد المحاولة."
-            )
+            finally:
+                _purge()
 
-    # ── مسح VRAM (يُستدعى من Railway) ────────────────
-    def clear_vram(self) -> dict:
-        if self.device == "cuda":
-            torch.cuda.empty_cache()
-            gc.collect()
-            pynvml.nvmlInit()
-            h    = pynvml.nvmlDeviceGetHandleByIndex(0)
-            info = pynvml.nvmlDeviceGetMemoryInfo(h)
-            free = round(info.free / 1e9, 1)
-            print(f"[GPU] VRAM حرة بعد المسح: {free}GB")
-            return {"vram_free_gb": free}
-        return {"vram_free_gb": 0}
+        frames = output.frames[0]
+        processed = []
+        for f in frames:
+            arr = np.array(f) if not isinstance(f, np.ndarray) else f
+            if arr.max() <= 1.0:
+                arr = (arr * 255).clip(0, 255).astype(np.uint8)
+            else:
+                arr = arr.clip(0, 255).astype(np.uint8)
+            processed.append(arr)
 
-    # ── معلومات GPU (للـ Dashboard و Railway) ─────────
-    def gpu_info(self) -> dict:
-        if self.device != "cuda":
-            return {"gpu": None, "vram_free_gb": 0, "temp_c": 0}
-        try:
-            pynvml.nvmlInit()
-            h    = pynvml.nvmlDeviceGetHandleByIndex(0)
-            info = pynvml.nvmlDeviceGetMemoryInfo(h)
-            temp = pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)
-            return {
-                "gpu":           torch.cuda.get_device_name(0),
-                "vram_total_gb": round(info.total / 1e9, 1),
-                "vram_free_gb":  round(info.free  / 1e9, 1),
-                "vram_used_gb":  round(info.used  / 1e9, 1),
-                "temp_c":        temp,
-                "profile":       self.profile_key,
-                "profile_label": VRAM_PROFILES[self.profile_key]["label"],
-            }
-        except Exception as e:
-            return {"error": str(e)}
+        return np.stack(processed)
+
+    def health(self) -> dict:
+        return {
+            "model_loaded": self.pipe is not None,
+            "ram_used_gb": round(_ram_gb(), 2),
+            "vram_used_gb": round(_vram_gb(), 2),
+            "vram_peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0,
+            "profiles": {k: v["label"] for k, v in VRAM_PROFILES.items()},
+        }

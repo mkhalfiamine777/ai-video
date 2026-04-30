@@ -1,16 +1,17 @@
 package handlers
 
 import (
-    "encoding/json"
-    "fmt"
-    "log"
-    "os"
-    "sync"
-    "time"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"time"
 
-    "ai-video-cloud/db"
+	"ai-video-cloud/auth"
+	"ai-video-cloud/db"
 
-    "github.com/gofiber/websocket/v2"
+	"github.com/gofiber/websocket/v2"
 )
 
 type WSMessage struct {
@@ -26,6 +27,7 @@ type WSHub struct {
     machine    *websocket.Conn
     dashboards map[*websocket.Conn]bool
     mu         sync.RWMutex
+    writeMu    sync.Mutex      // قفل أمان لمنع التداخل عند الكتابة
     db         *db.DB
     activeJobs int
 }
@@ -75,24 +77,42 @@ func (h *WSHub) BroadcastProgress(msg WSMessage) {
     defer h.mu.RUnlock()
     data, _ := json.Marshal(msg)
     for conn := range h.dashboards {
+        h.writeMu.Lock()
         _ = conn.WriteMessage(1, data)
+        h.writeMu.Unlock()
     }
 }
 
 func (h *WSHub) sendToMachine(msg WSMessage) error {
     data, _ := json.Marshal(msg)
+    h.writeMu.Lock()
+    defer h.writeMu.Unlock()
+    if h.machine == nil { return fmt.Errorf("machine disconnected") }
     return h.machine.WriteMessage(1, data)
 }
 
 func MachineWSHandler(hub *WSHub) func(*websocket.Conn) {
     return func(c *websocket.Conn) {
-        secret := c.Headers("X-Machine-Secret")
-        if secret == "" {
-            secret = c.Query("secret")
-        }
-        if secret != os.Getenv("MACHINE_SECRET") && os.Getenv("MACHINE_SECRET") != "" {
-            _ = c.Close()
-            return
+        // التحقق من الأمان عبر التوكن أو السر
+        token := c.Query("token")
+        if token != "" {
+            _, err := auth.ValidateToken(token)
+            if err != nil {
+                log.Println("[WS] رفض اتصال الآلة: توكن غير صحيح")
+                _ = c.Close()
+                return
+            }
+        } else {
+            // الاستمرار في دعم X-Machine-Secret للتوافق مع المحركات القديمة حالياً
+            secret := c.Headers("X-Machine-Secret")
+            if secret == "" {
+                secret = c.Query("secret")
+            }
+            if secret != os.Getenv("MACHINE_SECRET") && os.Getenv("MACHINE_SECRET") != "" {
+                log.Println("[WS] رفض اتصال الآلة: سر غير صحيح")
+                _ = c.Close()
+                return
+            }
         }
         hub.mu.Lock()
         hub.machine = c
@@ -138,6 +158,20 @@ func MachineWSHandler(hub *WSHub) func(*websocket.Conn) {
 
 func DashboardWSHandler(hub *WSHub) func(*websocket.Conn) {
     return func(c *websocket.Conn) {
+        token := c.Query("token")
+        if token == "" {
+            log.Println("[WS] رفض اتصال لوحة التحكم: توكن مفقود")
+            _ = c.Close()
+            return
+        }
+
+        _, err := auth.ValidateToken(token)
+        if err != nil {
+            log.Println("[WS] رفض اتصال لوحة التحكم: توكن غير صحيح")
+            _ = c.Close()
+            return
+        }
+
         hub.mu.Lock()
         hub.dashboards[c] = true
         hub.mu.Unlock()

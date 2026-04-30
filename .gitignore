@@ -1,49 +1,33 @@
-# ========================
-# Python (AI Backend)
-# ========================
+# الأسرار والمتغيرات البيئية
+.env
+*.env
+MACHINE_SECRET
+JWT_SECRET
+
+# بايثون
 __pycache__/
 *.py[cod]
 *$py.class
 venv/
-env/
-.env
-
-# ========================
-# AI Models & Media Output
-# ========================
-models/
-output/
-*.pth
-*.pt
-*.safetensors
-*.gguf
+.venv/
+.pytest_cache/
 *.mp4
-*.mkv
-*.wav
-*.mp3
+*.png
+*.jpg
 
-# ========================
-# Node.js (React/Electron Frontend)
-# ========================
-node_modules/
-dist/
-build/
-.npm/
-npm-debug.log*
-
-# ========================
-# Go (Railway Cloud)
-# ========================
-cloud/server
+# Go
+bin/
+cloud/cloud_server
 *.exe
+*.exe~
 *.dll
 *.so
 *.dylib
 
-# ========================
-# OS & IDE Files
-# ========================
+# تقارير وسجلات
+logs/
+*.log
+
+# نظام التشغيل
 .DS_Store
 Thumbs.db
-.idea/
-.vscode/
