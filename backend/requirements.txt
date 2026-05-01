@@ -6,7 +6,7 @@ imageio-ffmpeg
 fastapi
 uvicorn[standard]
 psutil
-pydantic>=2
+pydantic>=2.13.3
 optimum-quanto
 safetensors
 torch>=2.2
