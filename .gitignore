@@ -15,9 +15,10 @@ Thumbs.db
 !.vscode/extensions.json
 .idea/
 
-# Frontend
-frontend/dist/
-frontend/node_modules/
+# Frontend & Root Node artifacts
+node_modules/
+dist/
+package-lock.json (ignore root if needed, but usually we keep it in subfolders)
 
 # Python
 __pycache__/
