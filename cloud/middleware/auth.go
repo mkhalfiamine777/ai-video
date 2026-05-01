@@ -11,7 +11,8 @@ func JWTMiddleware(c *fiber.Ctx) error {
 	authHeader := c.Get("Authorization")
 	if authHeader == "" {
 		return c.Status(401).JSON(fiber.Map{
-			"error": "Authentication token is missing",
+			"error_code": "TOKEN_MISSING",
+			"message":    "Authentication token is missing",
 		})
 	}
 
@@ -19,14 +20,16 @@ func JWTMiddleware(c *fiber.Ctx) error {
 	parts := strings.Split(authHeader, " ")
 	if len(parts) != 2 || parts[0] != "Bearer" {
 		return c.Status(401).JSON(fiber.Map{
-			"error": "Invalid authorization format (use: Bearer <token>)",
+			"error_code": "INVALID_AUTH_FORMAT",
+			"message":    "Invalid authorization format (use: Bearer <token>)",
 		})
 	}
 
 	claims, err := auth.ValidateToken(parts[1])
 	if err != nil {
 		return c.Status(401).JSON(fiber.Map{
-			"error": "Invalid or expired token",
+			"error_code": "INVALID_TOKEN",
+			"message":    "Invalid or expired token",
 		})
 	}
 

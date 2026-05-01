@@ -2,7 +2,7 @@ import asyncio
 import json
 import websockets
 import os
-import requests
+import httpx
 from utils.logging_config import setup_logger
 
 logger = setup_logger("CloudBridge")
@@ -17,13 +17,28 @@ class CloudBridge:
         self.secret = os.getenv("MACHINE_SECRET")
         self.local_api = f"http://localhost:{os.getenv('ENGINE_PORT', 8000)}"
         self.active_websocket = None
+        # ✅ AsyncClient مشترك يدير connection pooling
+        self.http = httpx.AsyncClient(timeout=10.0)
+
+    async def close(self):
+        """Cleanup on shutdown."""
+        await self.http.aclose()
 
     async def connect_and_listen(self):
         """الاتصال بالسحابة وبدء حلقة الاستماع الدائمة"""
-        connector_uri = f"{self.uri}?secret={self.secret}"
+        if not self.secret:
+            logger.warning("⚠️  MACHINE_SECRET not set — connection will be rejected by Cloud")
+
+        extra_headers = {"X-Machine-Secret": self.secret} if self.secret else {}
+
         while True:
             try:
-                async with websockets.connect(connector_uri) as ws:
+                async with websockets.connect(
+                    self.uri,
+                    extra_headers=extra_headers,
+                    ping_interval=20,  # ping كل 20 ثانية
+                    ping_timeout=10,   # 10 ثوانٍ للرد قبل اعتبار الاتصال مقطوعاً
+                ) as ws:
                     self.active_websocket = ws
                     logger.info("✅ Connected to Cloud Hub. Listening for commands...")
                     async for message in ws:
@@ -48,11 +63,16 @@ class CloudBridge:
                 # ملاحظة: الـ payload قادم كـ JSON String من Go
                 try:
                     actual_payload = json.loads(payload) if isinstance(payload, str) else payload
-                    resp = requests.post(f"{self.local_api}/generate", json=actual_payload)
+                    resp = await self.http.post(
+                        f"{self.local_api}/generate",
+                        json=actual_payload,
+                    )
                     if resp.status_code == 202:
                         logger.info(f"✅ Job {job_id} effectively triggered locally.")
                     else:
-                        logger.error(f"❌ Local engine rejected job: {resp.text}")
+                        logger.error(f"❌ Local engine rejected job ({resp.status_code}): {resp.text}")
+                except httpx.RequestError as inner_e:
+                    logger.error(f"HTTP error dispatching job {job_id}: {inner_e}")
                 except Exception as inner_e:
                     logger.error(f"Payload parsing failed for job {job_id}: {inner_e}")
             

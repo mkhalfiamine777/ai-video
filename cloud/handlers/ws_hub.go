@@ -1,6 +1,7 @@
 package handlers
 
 import (
+    "crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -103,12 +104,16 @@ func MachineWSHandler(hub *WSHub) func(*websocket.Conn) {
                 return
             }
         } else {
-            // الاستمرار في دعم X-Machine-Secret للتوافق مع المحركات القديمة حالياً
+            // X-Machine-Secret في header فقط (لا query string)
             secret := c.Headers("X-Machine-Secret")
-            if secret == "" {
-                secret = c.Query("secret")
+            expected := os.Getenv("MACHINE_SECRET")
+
+            if expected == "" {
+                log.Println("[WS] ❌ MACHINE_SECRET not configured on server, rejecting connection")
+                _ = c.Close()
+                return
             }
-            if secret != os.Getenv("MACHINE_SECRET") && os.Getenv("MACHINE_SECRET") != "" {
+            if subtle.ConstantTimeCompare([]byte(secret), []byte(expected)) != 1 {
                 log.Println("[WS] رفض اتصال الآلة: سر غير صحيح")
                 _ = c.Close()
                 return

@@ -23,28 +23,49 @@ func Connect(url string) *DB {
 // Migrate creates necessary tables and indexes
 func Migrate(d *DB) {
     if d.pool == nil { return }
-    d.pool.Exec(context.Background(), `
+    ctx := context.Background()
+
+    // ENUM للـ status (آمن من القيم العشوائية)
+    d.pool.Exec(ctx, `
+        DO $$ BEGIN
+            CREATE TYPE job_status AS ENUM ('queued','running','done','failed','cancelled');
+        EXCEPTION WHEN duplicate_object THEN null; END $$;
+    `)
+
+    d.pool.Exec(ctx, `
         CREATE TABLE IF NOT EXISTS users (
-            id         TEXT PRIMARY KEY,
-            email      TEXT UNIQUE NOT NULL,
-            plan       TEXT DEFAULT 'free',
-            created_at TIMESTAMPTZ DEFAULT NOW()
+            id              TEXT PRIMARY KEY,
+            email           TEXT UNIQUE NOT NULL,
+            password_hash   TEXT NOT NULL DEFAULT '',
+            plan            TEXT DEFAULT 'free',
+            is_active       BOOLEAN DEFAULT true,
+            last_login_at   TIMESTAMPTZ,
+            created_at      TIMESTAMPTZ DEFAULT NOW(),
+            updated_at      TIMESTAMPTZ DEFAULT NOW()
         );
+
         CREATE TABLE IF NOT EXISTS jobs (
             id             TEXT PRIMARY KEY,
-            user_id        TEXT REFERENCES users(id),
+            user_id        TEXT REFERENCES users(id) ON DELETE CASCADE,
             prompt         TEXT NOT NULL,
-            quality_preset TEXT DEFAULT '4K_30fps',
+            quality_preset TEXT DEFAULT 'ultra_safe',
             status         TEXT DEFAULT 'queued',
-            progress       INT  DEFAULT 0,
+            progress       INT  DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
             message        TEXT DEFAULT '',
             output_path    TEXT DEFAULT '',
+            error_code     TEXT,
             created_at     TIMESTAMPTZ DEFAULT NOW(),
-            updated_at     TIMESTAMPTZ DEFAULT NOW()
+            updated_at     TIMESTAMPTZ DEFAULT NOW(),
+            completed_at   TIMESTAMPTZ
         );
-        -- إضافة الفهارس (Performance Boost)
-        CREATE INDEX IF NOT EXISTS idx_jobs_user_id ON jobs(user_id);
-        CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
+
+        -- فهارس محسَّنة
+        CREATE INDEX IF NOT EXISTS idx_jobs_user_created
+            ON jobs(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_jobs_active
+            ON jobs(status) WHERE status IN ('queued','running');
+        CREATE INDEX IF NOT EXISTS idx_users_email_lower
+            ON users(LOWER(email));
     `)
 }
 
@@ -71,7 +92,7 @@ func (d *DB) UpdateJobDone(id string) {
 func (d *DB) UpdateJobError(id, errMsg string) {
     if d.pool == nil { return }
     d.pool.Exec(context.Background(),
-        `UPDATE jobs SET status='error',message=$1,updated_at=NOW() WHERE id=$2`, errMsg, id)
+        `UPDATE jobs SET status='failed',message=$1,updated_at=NOW() WHERE id=$2`, errMsg, id)
 }
 
 func (d *DB) GetJob(id, userID string) map[string]any {
@@ -115,6 +136,41 @@ func (d *DB) CancelJob(id, userID string) error {
         return fmt.Errorf("job not found or access denied")
     }
     return nil
+}
+
+type User struct {
+    ID           string
+    Email        string
+    PasswordHash string
+    Plan         string
+    IsActive     bool
+}
+
+func (d *DB) GetUserByEmail(email string) (*User, error) {
+    if d.pool == nil { return nil, fmt.Errorf("db unavailable") }
+    row := d.pool.QueryRow(context.Background(),
+        `SELECT id, email, password_hash, plan, is_active
+         FROM users WHERE LOWER(email)=LOWER($1)`, email)
+    var u User
+    err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Plan, &u.IsActive)
+    if err != nil {
+        return nil, err
+    }
+    return &u, nil
+}
+
+func (d *DB) CreateUser(id, email, passwordHash string) error {
+    if d.pool == nil { return fmt.Errorf("db unavailable") }
+    _, err := d.pool.Exec(context.Background(),
+        `INSERT INTO users(id, email, password_hash) VALUES($1, $2, $3)`,
+        id, email, passwordHash)
+    return err
+}
+
+func (d *DB) UpdateLastLogin(userID string) {
+    if d.pool == nil { return }
+    d.pool.Exec(context.Background(),
+        `UPDATE users SET last_login_at=NOW() WHERE id=$1`, userID)
 }
 
 func (d *DB) Close() {

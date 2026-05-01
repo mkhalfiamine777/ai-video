@@ -4,7 +4,7 @@ export const useStore = create((set) => ({
   prompt: '',
   setPrompt: (text) => set({ prompt: text }),
   
-  quality: 'safe',
+  quality: 'ultra_safe',
   setQuality: (q) => set({ quality: q }),
   
   isGenerating: false,

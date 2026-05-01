@@ -5,7 +5,7 @@ import base64
 import asyncio
 import imageio
 import numpy as np
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Response
 
 from api.models import GenerateRequest, JobResponse, JobStatus
 from engine.generator import VRAM_PROFILES
@@ -64,13 +64,38 @@ async def generate(req: GenerateRequest, background_tasks: BackgroundTasks):
     background_tasks.add_task(_run_job_wrapper, job_id, req)
     logger.info("Job %s queued — profile: %s", job_id, req.profile)
 
-    return JobResponse(job_id=job_id, **jobs[job_id])
+    job_data = {k: v for k, v in jobs[job_id].items() if k != "video_b64"}
+    return JobResponse(job_id=job_id, **job_data)
 
 @router.get("/status/{job_id}", response_model=JobResponse)
 async def status(job_id: str):
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
-    return JobResponse(job_id=job_id, **jobs[job_id])
+    job_data = {k: v for k, v in jobs[job_id].items() if k != "video_b64"}
+    return JobResponse(job_id=job_id, **job_data)
+
+@router.get("/download/{job_id}")
+async def download(job_id: str):
+    """تحميل الفيديو المُولَّد كملف MP4 (streaming)."""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = jobs[job_id]
+    if job["status"] != JobStatus.done:
+        raise HTTPException(status_code=409, detail="Video not ready yet")
+
+    if not job.get("video_b64"):
+        raise HTTPException(status_code=404, detail="Video data missing")
+
+    video_bytes = base64.b64decode(job["video_b64"])
+    return Response(
+        content=video_bytes,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="{job_id}.mp4"',
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
 
 @router.get("/health")
 async def health():
@@ -116,6 +141,7 @@ async def _run_job_wrapper(job_id: str, req: GenerateRequest):
         buf.seek(0)
         job["video_b64"] = base64.b64encode(buf.read()).decode()
         job["status"] = JobStatus.done
+        job["video_available"] = True
         job["progress"] = 100
         
         if bridge:

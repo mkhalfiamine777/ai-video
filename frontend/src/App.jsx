@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Sparkles, Play, Download, Loader2, Video, RefreshCw } from 'lucide-react'
 import { useStore } from './store/useStore'
+import Login from './components/Login'
 import './App.css'
 
 const BACKEND_URL = "/api" // يمر عبر Vite Proxy → لا يوجد CORS
@@ -17,12 +18,37 @@ function App() {
   const [videoSrc, setVideoSrc] = useState(null)
   const failCount = useRef(0)
 
+  const [token, setToken] = useState(() => sessionStorage.getItem('token'))
+  const [user, setUser] = useState(() => {
+    const u = sessionStorage.getItem('user')
+    return u ? JSON.parse(u) : null
+  })
+
+  // إذا لم يُسجّل الدخول، اعرض Login
+  if (!token) {
+    return (
+      <div className="app-container">
+        <div className="blob primary"></div>
+        <div className="blob secondary"></div>
+        <Login onLoginSuccess={(t, u) => { setToken(t); setUser(u) }} />
+      </div>
+    )
+  }
+
   // وظيفة لمتابعة حالة التوليد (Polling) مع تحمل أخطاء localtunnel
   const pollStatus = async (id) => {
     try {
       const res = await fetch(`${BACKEND_URL}/status/${id}`, {
-        headers: { "Bypass-Tunnel-Reminder": "true" }
+        headers: { 
+            "Bypass-Tunnel-Reminder": "true",
+            "Authorization": `Bearer ${token}`
+        }
       })
+      if (res.status === 401) {
+        sessionStorage.clear()
+        setToken(null)
+        return
+      }
       if (!res.ok) throw new Error("السيرفر لا يستجيب")
 
       failCount.current = 0  // إعادة العداد عند النجاح
@@ -31,21 +57,30 @@ function App() {
 
       if (data.status === "done") {
         clearInterval(pollInterval.current)
+        if (!data.video_available) {
+          jobError("اكتمل التوليد لكن الفيديو غير متاح. أعد المحاولة.")
+          return
+        }
         try {
           const videoRes = await fetch(`${BACKEND_URL}/download/${id}`, {
-            headers: { "Bypass-Tunnel-Reminder": "true" }
+            headers: { 
+                "Bypass-Tunnel-Reminder": "true",
+                "Authorization": `Bearer ${token}`
+            }
           })
-          if (videoRes.ok) {
-            const blob = await videoRes.blob()
-            setVideoSrc(URL.createObjectURL(blob))
+          if (!videoRes.ok) {
+            throw new Error(`فشل تحميل الفيديو (${videoRes.status})`)
           }
+          const blob = await videoRes.blob()
+          setVideoSrc(URL.createObjectURL(blob))
+          jobDone()
         } catch (e) {
           console.error("فشل جلب الفيديو:", e)
+          jobError(`فشل تحميل الفيديو: ${e.message}`)
         }
-        jobDone()
-      } else if (data.status === "error") {
+      } else if (data.status === "failed") {
         clearInterval(pollInterval.current)
-        jobError(data.message || "فشل التوليد لسبب غير معروف")
+        jobError(data.error || data.message || "فشل التوليد لسبب غير معروف")
       }
     } catch (err) {
       failCount.current += 1
@@ -78,11 +113,12 @@ function App() {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
-          'Bypass-Tunnel-Reminder': 'true'
+          'Bypass-Tunnel-Reminder': 'true',
+          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           prompt,
-          vram_profile: quality
+          profile: quality
         })
       })
 
@@ -132,7 +168,17 @@ function App() {
 
       <main className="dashboard-card glass-panel">
         <header className="header">
-          <h1>محرك الفيديو AI</h1>
+          <div className="header-top">
+            <h1>محرك الفيديو AI</h1>
+            <div className="user-badge">
+              <span className="user-email">{user?.email}</span>
+              <button className="btn-logout" onClick={() => {
+                sessionStorage.clear()
+                setToken(null)
+                setUser(null)
+              }}>تسجيل الخروج</button>
+            </div>
+          </div>
           <p>حول خيالك إلى مقاطع سينمائية بجودة احترافية</p>
         </header>
 
@@ -154,9 +200,8 @@ function App() {
               onChange={(e) => setQuality(e.target.value)}
               disabled={isGenerating}
             >
-              <option value="balanced">جودة عالية (1080p)</option>
-              <option value="safe">جودة متوسطة (720p)</option>
-              <option value="ultra_safe">معاينة فورية (Fast)</option>
+              <option value="balanced">جودة عالية (480p · 17 إطار)</option>
+              <option value="ultra_safe">معاينة سريعة (320p · 9 إطارات)</option>
             </select>
 
             <button

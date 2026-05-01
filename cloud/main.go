@@ -1,6 +1,8 @@
 package main
 
 import (
+    "crypto/rand"
+    "encoding/base64"
     "log"
     "os"
     "time"
@@ -62,18 +64,47 @@ func main() {
 
     // --- نظام الحماية (Surgical Security) ---
     
-    // 1. فرض المتغيرات السرية
+    // 1. فرض السر السري للتوقيع — لا fallback في الإنتاج
     jwtSecret := os.Getenv("JWT_SECRET")
+    env := os.Getenv("ENVIRONMENT")
+
     if jwtSecret == "" {
-        log.Println("⚠️  Warning: JWT_SECRET not set, using default for development only")
-    } else {
-        auth.JWTSecret = []byte(jwtSecret)
+        if env == "production" {
+            log.Fatal("❌ JWT_SECRET is mandatory in production environment")
+        }
+        log.Println("⚠️  JWT_SECRET not set — using ephemeral secret (DEV ONLY)")
+        // توليد سر مؤقت لجلسة التطوير فقط
+        randomBytes := make([]byte, 32)
+        _, _ = rand.Read(randomBytes)
+        jwtSecret = base64.URLEncoding.EncodeToString(randomBytes)
+    }
+
+    if err := auth.SetJWTSecret(jwtSecret); err != nil {
+        log.Fatalf("❌ Invalid JWT_SECRET: %v", err)
     }
 
     api := app.Group("/api/v1")
     
-    // مسار تسجيل الدخول (مفتوح)
-    api.Post("/login", handlers.LoginHandler())
+    // Rate limiter صارم لـ /login: 5 محاولات لكل (IP + email) كل 15 دقيقة
+    loginLimiter := limiter.New(limiter.Config{
+        Max:        5,
+        Expiration: 15 * time.Minute,
+        KeyGenerator: func(c *fiber.Ctx) string {
+            // مفتاح مركّب من IP + email المرسل
+            var body struct{ Email string `json:"email"` }
+            _ = c.BodyParser(&body)
+            return "login:" + c.IP() + ":" + body.Email
+        },
+        LimitReached: func(c *fiber.Ctx) error {
+            return c.Status(429).JSON(fiber.Map{
+                "error_code": "TOO_MANY_ATTEMPTS",
+                "message":    "Too many login attempts. Try again in 15 minutes.",
+            })
+        },
+    })
+
+    // مسار تسجيل الدخول (مفتوح مع تقييد صارم)
+    api.Post("/login", loginLimiter, handlers.LoginHandler(database))
 
     // المسارات المحمية (Protected Routes)
     protected := api.Group("")

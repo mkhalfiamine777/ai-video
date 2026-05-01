@@ -1,8 +1,9 @@
 package auth
 
 import (
-	"time"
-	"github.com/golang-jwt/jwt/v5"
+    "fmt"
+    "time"
+    "github.com/golang-jwt/jwt/v5"
 )
 
 // Claims defines the structure of our JWT payload
@@ -12,8 +13,18 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
-// JWTSecret will be set from environment variables in main.go
-var JWTSecret = []byte("change-me-in-production-1234567890")
+// JWTSecret يجب أن يُهيّأ من main.go قبل أي استخدام.
+// قيمة فارغة تعني "غير مُهيَّأ" وستُسبب فشلاً صريحاً عند الاستخدام.
+var JWTSecret []byte
+
+// SetJWTSecret يهيّئ السر مع تحقق من الحد الأدنى للأمان.
+func SetJWTSecret(secret string) error {
+    if len(secret) < 32 {
+        return fmt.Errorf("JWT secret must be at least 32 characters (got %d)", len(secret))
+    }
+    JWTSecret = []byte(secret)
+    return nil
+}
 
 // GenerateToken creates a new JWT for a specific user
 func GenerateToken(userID, email string) (string, error) {

@@ -31,4 +31,5 @@ class JobResponse(BaseModel):
     total_steps: int = 0
     elapsed_sec: float = 0
     error: Optional[str] = None
-    video_b64: Optional[str] = None   # base64 MP4
+    # ⚠️ video_b64 محذوف عن قصد. استعمل GET /download/{job_id} لجلب الفيديو.
+    video_available: bool = False

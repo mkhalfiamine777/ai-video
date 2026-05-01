@@ -2,19 +2,21 @@ package handlers
 
 import (
     "fmt"
+    "time"
     "ai-video-cloud/auth"
     "ai-video-cloud/db"
     "github.com/gofiber/fiber/v2"
     "github.com/google/uuid"
     "github.com/go-playground/validator/v10"
+    "golang.org/x/crypto/bcrypt"
 )
 
 type GenerateRequest struct {
     Prompt          string `json:"prompt" validate:"required,min=3,max=500"`
     NegativePrompt  string `json:"negative_prompt" validate:"max=500"`
-    Profile         string `json:"profile" validate:"required,oneof=4K_30fps ultra_safe balanced"`
+    Profile         string `json:"profile" validate:"required,oneof=ultra_safe balanced"`
     Seed            int    `json:"seed"`
-    FPS             int    `json:"fps" validate:"min=4,max=60"`
+    FPS             int    `json:"fps" validate:"min=4,max=24"`
 }
 
 func GenerateHandler(hub *WSHub, database *db.DB) fiber.Handler {
@@ -38,10 +40,10 @@ func GenerateHandler(hub *WSHub, database *db.DB) fiber.Handler {
         }
 
         if req.Profile == "" {
-            req.Profile = "4K_30fps"
+            req.Profile = "ultra_safe"
         }
         if req.FPS == 0 {
-            req.FPS = 24
+            req.FPS = 8
         }
         
         jobID := uuid.New().String()
@@ -114,32 +116,74 @@ func CancelJobHandler(hub *WSHub, database *db.DB) fiber.Handler {
 
 // LoginRequest defines the expected payload for the login endpoint
 type LoginRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+    Email    string `json:"email" validate:"required,email"`
+    Password string `json:"password" validate:"required,min=8,max=128"`
 }
 
 // LoginHandler authenticates the user and returns a JWT
-func LoginHandler() fiber.Handler {
-	return func(c *fiber.Ctx) error {
-		var req LoginRequest
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
+func LoginHandler(database *db.DB) fiber.Handler {
+    validate := validator.New()
+    return func(c *fiber.Ctx) error {
+        var req LoginRequest
+        if err := c.BodyParser(&req); err != nil {
+            return c.Status(400).JSON(fiber.Map{
+                "error_code": "INVALID_BODY",
+                "message":    "Invalid request body",
+            })
+        }
+        if err := validate.Struct(req); err != nil {
+            return c.Status(400).JSON(fiber.Map{
+                "error_code": "VALIDATION_FAILED",
+                "message":    "Email and password (min 8 chars) are required",
+            })
+        }
 
-		// TODO: Implement actual database user validation
-		// For now, we use a simple hardcoded check as per the implementation plan
-		if req.Email != "user@example.com" || req.Password != "password123" {
-			return c.Status(401).JSON(fiber.Map{"error": "Invalid email or password"})
-		}
+        user, err := database.GetUserByEmail(req.Email)
+        if err != nil {
+            // ⚠️ ردّ موحَّد لتجنّب user enumeration
+            time.Sleep(100 * time.Millisecond)  // مقاومة timing attacks
+            return c.Status(401).JSON(fiber.Map{
+                "error_code": "INVALID_CREDENTIALS",
+                "message":    "Invalid email or password",
+            })
+        }
 
-		token, err := auth.GenerateToken(req.Email, req.Email)
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to generate token"})
-		}
+        if !user.IsActive {
+            return c.Status(403).JSON(fiber.Map{
+                "error_code": "ACCOUNT_DISABLED",
+                "message":    "Account is disabled",
+            })
+        }
 
-		return c.JSON(fiber.Map{
-			"token":   token,
-			"expires": "24h",
-		})
-	}
+        if err := bcrypt.CompareHashAndPassword(
+            []byte(user.PasswordHash),
+            []byte(req.Password),
+        ); err != nil {
+            return c.Status(401).JSON(fiber.Map{
+                "error_code": "INVALID_CREDENTIALS",
+                "message":    "Invalid email or password",
+            })
+        }
+
+        token, err := auth.GenerateToken(user.ID, user.Email)
+        if err != nil {
+            return c.Status(500).JSON(fiber.Map{
+                "error_code": "TOKEN_GENERATION_FAILED",
+                "message":    "Could not generate authentication token",
+            })
+        }
+
+        // تحديث آخر تسجيل دخول (async، لا نحجب الـ response)
+        go database.UpdateLastLogin(user.ID)
+
+        return c.JSON(fiber.Map{
+            "token":      token,
+            "expires_in": 86400, // 24h in seconds
+            "user": fiber.Map{
+                "id":    user.ID,
+                "email": user.Email,
+                "plan":  user.Plan,
+            },
+        })
+    }
 }

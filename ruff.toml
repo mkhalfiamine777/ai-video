@@ -1,0 +1,22 @@
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "C4",   # flake8-comprehensions
+    "UP",   # pyupgrade
+    "S",    # flake8-bandit (security)
+]
+ignore = [
+    "S101",  # assert في الاختبارات OK
+    "E501",  # سطور طويلة (نتركها لـ formatter)
+]
+
+[lint.per-file-ignores]
+"backend/tests/*" = ["S101", "S105", "S106"]  # اختبارات فيها passwords mock
+"backend/api/models.py" = ["UP007"] # لضمان التوافق مع pydantic في بعض النسخ

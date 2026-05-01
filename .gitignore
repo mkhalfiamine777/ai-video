@@ -1,16 +1,33 @@
-# الأسرار والمتغيرات البيئية
+# الأسرار والمتغيرات البيئية (Mandatory)
 .env
 *.env
 MACHINE_SECRET
 JWT_SECRET
 
-# بايثون
+# نظام التشغيل
+desktop.ini
+Thumbs.db
+.DS_Store
+
+# IDE
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+
+# Frontend
+frontend/dist/
+frontend/node_modules/
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
 venv/
 .venv/
 .pytest_cache/
+.coverage
+htmlcov/
 *.mp4
 *.png
 *.jpg
@@ -28,6 +45,8 @@ cloud/cloud_server
 logs/
 *.log
 
-# نظام التشغيل
-.DS_Store
-Thumbs.db
+# Models (لا يجب أن تُلتزم في الـ repo أبداً)
+*.safetensors
+*.ckpt
+*.pth
+*.bin

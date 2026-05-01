@@ -14,8 +14,8 @@ WORKDIR /app
 # تثبيت PyTorch أولاً لضمان دعم CUDA
 RUN pip3 install --no-cache-dir torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
 
-# تثبيت بقية المتطلبات
-COPY requirements.txt .
+# تثبيت متطلبات الـ backend (المصدر الوحيد للحقيقة)
+COPY backend/requirements.txt .
 RUN pip3 install --no-cache-dir -r requirements.txt
 
 # نسخ كود المشروع
