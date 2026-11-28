@@ -13,7 +13,12 @@ class CloudBridge:
     يدعم الاستماع للأوامر (Full-Duplex) وإرسال التحديثات.
     """
     def __init__(self):
-        self.uri = os.getenv("WS_URL") or "ws://localhost:3000/ws/machine"
+        # WS_URL is the canonical name; CLOUD_HUB_URL kept as a fallback for older .env files
+        self.uri = (
+            os.getenv("WS_URL")
+            or os.getenv("CLOUD_HUB_URL")
+            or "ws://localhost:3000/ws/machine"
+        )
         self.secret = os.getenv("MACHINE_SECRET")
         self.local_api = f"http://localhost:{os.getenv('ENGINE_PORT', 8000)}"
         self.active_websocket = None
