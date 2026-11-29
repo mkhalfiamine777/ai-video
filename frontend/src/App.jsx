@@ -10,7 +10,7 @@ function App() {
   const {
     prompt, setPrompt,
     quality, setQuality,
-    isGenerating, progress, statusMsg, jobId, videoReady, errorMsg,
+    isGenerating, progress, statusMsg, videoReady, errorMsg,
     startJob, updateProgress, jobDone, jobError, reset
   } = useStore()
 
@@ -23,6 +23,9 @@ function App() {
     const u = sessionStorage.getItem('user')
     return u ? JSON.parse(u) : null
   })
+
+  useEffect(() => () => clearInterval(pollInterval.current), [])
+  useEffect(() => () => { if (videoSrc) URL.revokeObjectURL(videoSrc) }, [videoSrc])
 
   // إذا لم يُسجّل الدخول، اعرض Login
   if (!token) {
@@ -153,13 +156,6 @@ function App() {
     }
     reset()
   }
-
-  useEffect(() => {
-    return () => {
-      clearInterval(pollInterval.current)
-      if (videoSrc) URL.revokeObjectURL(videoSrc)
-    }
-  }, [])
 
   return (
     <div className="app-container">
