@@ -16,7 +16,7 @@ type GenerateRequest struct {
     NegativePrompt  string `json:"negative_prompt" validate:"max=500"`
     Profile         string `json:"profile" validate:"required,oneof=ultra_safe balanced"`
     Seed            int    `json:"seed"`
-    FPS             int    `json:"fps" validate:"min=4,max=24"`
+    FPS             int    `json:"fps" validate:"omitempty,min=4,max=24"`
 }
 
 func GenerateHandler(hub *WSHub, database *db.DB) fiber.Handler {
