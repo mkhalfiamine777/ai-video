@@ -9,16 +9,28 @@ This version implements the "Surgical Loading" strategy:
 3. Load UNet -> Stream from safetensors directly to GPU (bypassing RAM buffer).
 """
 
+from __future__ import annotations
+
 import gc
 import os
 import logging
 import threading
 from typing import Optional, Callable
 
-import torch
 import numpy as np
 
 from utils.logging_config import setup_logger
+
+# MOCK_MODEL=1 → never import torch/diffusers; generate() returns a tiny placeholder clip.
+# Read once at import time. Default (unset) keeps the real model path unchanged.
+MOCK_MODEL = os.getenv("MOCK_MODEL", "").strip().lower() in ("1", "true", "yes")
+
+if MOCK_MODEL:
+    torch = None
+else:
+    import torch
+
+MOCK_SIZE = 64  # px, multiple of 16 so the MP4 encoder doesn't need to resize
 
 os.environ.setdefault(
     "PYTORCH_CUDA_ALLOC_CONF",
@@ -54,7 +66,7 @@ def _ram_gb() -> float:
 
 
 def _vram_gb() -> float:
-    if not torch.cuda.is_available():
+    if torch is None or not torch.cuda.is_available():
         return 0.0
     return torch.cuda.memory_allocated() / 1e9
 
@@ -65,7 +77,7 @@ def _snap(label: str) -> None:
 
 def _purge(label: str = "") -> None:
     gc.collect()
-    if torch.cuda.is_available():
+    if torch is not None and torch.cuda.is_available():
         torch.cuda.empty_cache()
     if label:
         _snap(f"After Purge [{label}]")
@@ -143,6 +155,11 @@ class VideoGenerator:
         self._encoder_stage = _TextEncoderStage(model_id)
 
     def load_model(self) -> None:
+        if MOCK_MODEL:
+            self.pipe = "mock"
+            logger.warning("🧪 MOCK_MODEL=1 — skipping torch/diffusers, placeholder video only.")
+            return
+
         from diffusers import AutoencoderKLCogVideoX, CogVideoXTransformer3DModel, CogVideoXDPMScheduler, CogVideoXPipeline
 
         _purge("Pre-load Initialization")
@@ -199,6 +216,9 @@ class VideoGenerator:
         cfg = VRAM_PROFILES[profile]
         total_steps = cfg["num_inference_steps"]
 
+        if MOCK_MODEL:
+            return self._mock_frames(cfg["num_frames"], total_steps, on_progress)
+
         # Stage A: Pre-encoding (Temporary T5)
         logger.info("📝 Encoding prompted state …")
         prompt_embeds, negative_embeds = self._encoder_stage.encode(
@@ -245,11 +265,29 @@ class VideoGenerator:
 
         return np.stack(processed)
 
+    @staticmethod
+    def _mock_frames(
+        num_frames: int,
+        total_steps: int,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> np.ndarray:
+        """Black 64x64 frames with a white bar sliding left→right (uint8, N×H×W×3)."""
+        if on_progress:
+            for step in range(1, total_steps + 1):
+                on_progress(step, total_steps)
+        frames = np.zeros((num_frames, MOCK_SIZE, MOCK_SIZE, 3), dtype=np.uint8)
+        for i in range(num_frames):
+            x = (i * MOCK_SIZE) // max(num_frames, 1)
+            frames[i, :, x : x + 4, :] = 255
+        return frames
+
     def health(self) -> dict:
+        has_cuda = torch is not None and torch.cuda.is_available()
         return {
             "model_loaded": self.pipe is not None,
+            "mock": MOCK_MODEL,
             "ram_used_gb": round(_ram_gb(), 2),
             "vram_used_gb": round(_vram_gb(), 2),
-            "vram_peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0,
+            "vram_peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2) if has_cuda else 0,
             "profiles": {k: v["label"] for k, v in VRAM_PROFILES.items()},
         }
